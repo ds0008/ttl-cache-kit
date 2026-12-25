@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from concurrent.futures import Future
 from types import MappingProxyType
 from contextlib import contextmanager
@@ -40,8 +41,9 @@ class TTLCache:
         with self._lock:
             self._counts = dict(hits=0, misses=0, expirations=0, invalidations=0, evictions=0)
 
-    def _purge(self):
-        now = self._clock()
+    def _purge(self, now=None):
+        if now is None:
+            now = self._clock()
         expired = [k for k, (_, deadline) in self._entries.items() if deadline <= now]
         for key in expired:
             del self._entries[key]
@@ -82,15 +84,40 @@ class TTLCache:
         if effective_ttl <= 0:
             self.delete(key)
             return
-        expires_at = self._clock() + effective_ttl
         with self._lock:
-            if self._max_size is not None and len(self._entries) >= self._max_size:
-                self._purge()
-                if key not in self._entries and len(self._entries) >= self._max_size:
-                    self._entries.popitem(last=False)
-                    self._counts["evictions"] += 1
-            self._entries[key] = (value, expires_at)
-            self._entries.move_to_end(key)
+            now = self._clock()
+            deadline = now + effective_ttl
+            self._make_room(1, now)
+            self._store(key, value, deadline)
+
+    def _make_room(self, count, now):
+        if self._max_size is not None and len(self._entries) + count > self._max_size:
+            self._purge(now)
+
+    def _store(self, key, value, expires_at):
+        if self._max_size is not None and key not in self._entries:
+            if len(self._entries) >= self._max_size:
+                self._entries.popitem(last=False)
+                self._counts["evictions"] += 1
+        self._entries[key] = (value, expires_at)
+        self._entries.move_to_end(key)
+
+    def set_many(self, items: Mapping[str, Any], ttl: float | None = None) -> None:
+        """Write a mapping in iteration order with a shared deadline."""
+        values = dict(items)
+        if not values:
+            return
+        duration = self._default_ttl if ttl is None else ttl
+        with self._lock:
+            if duration <= 0:
+                for key in values:
+                    self._delete(key)
+                return
+            now = self._clock()
+            deadline = now + duration
+            self._make_room(len(values), now)
+            for key, value in values.items():
+                self._store(key, value, deadline)
 
     def touch(self, key: str, ttl: float) -> bool:
         """Reset a live entry's deadline without changing its value or LRU position."""
@@ -111,24 +138,47 @@ class TTLCache:
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                self._counts["misses"] += 1
-                return default
-            value, expires_at = entry
-            if self._clock() >= expires_at:
-                del self._entries[key]
-                self._counts["misses"] += 1
-                self._counts["expirations"] += 1
-                return default
-            self._entries.move_to_end(key)
-            self._counts["hits"] += 1
-            return value
+            return self._lookup(key, default)
+
+    def _lookup(self, key, default, now=None):
+        entry = self._entries.get(key)
+        if entry is None:
+            self._counts["misses"] += 1
+            return default
+        value, expires_at = entry
+        if now is None:
+            now = self._clock()
+        if now >= expires_at:
+            del self._entries[key]
+            self._counts["misses"] += 1
+            self._counts["expirations"] += 1
+            return default
+        self._entries.move_to_end(key)
+        self._counts["hits"] += 1
+        return value
+
+    def get_many(self, keys: Iterable[str]) -> dict[str, Any]:
+        """Return live hits for distinct keys, including stored None values."""
+        requested = dict.fromkeys(keys)
+        if not requested:
+            return {}
+        missing = object()
+        result = {}
+        with self._lock:
+            now = self._clock()
+            for key in requested:
+                value = self._lookup(key, missing, now)
+                if value is not missing:
+                    result[key] = value
+        return result
 
     def delete(self, key: str) -> None:
         with self._lock:
-            if self._entries.pop(key, None) is not None:
-                self._counts["invalidations"] += 1
+            self._delete(key)
+
+    def _delete(self, key):
+        if self._entries.pop(key, None) is not None:
+            self._counts["invalidations"] += 1
 
     def invalidate_prefix(self, prefix: str) -> int:
         with self._lock:

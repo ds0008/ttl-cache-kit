@@ -27,6 +27,18 @@ position and hit/miss counts stay unchanged. Missing or expired keys return
 `False`. An expired entry is removed and counted once. A nonpositive or
 nonfinite TTL raises `ValueError` without changing the entry.
 
+## Batch operations
+
+```python
+cache.set_many({"a": 0, "b": None}, ttl=30)
+cache.get_many(["b", "missing", "a"])  # {"b": None, "a": 0}
+```
+
+Each nonempty batch takes the lock once and uses one time snapshot. Reads
+count each distinct key once in first-seen order and omit misses. Writes
+follow mapping order, so later entries can evict earlier ones at capacity.
+Omit `ttl` for the cache default. A nonpositive TTL deletes the supplied keys.
+
 ## Run Tests
 
 ```bash

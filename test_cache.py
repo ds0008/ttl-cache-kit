@@ -1,7 +1,7 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cache import TTLCache
 
@@ -197,6 +197,51 @@ class TestTTLCache(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Recursive load"):
             cache.get_or_load("a", lambda: cache.get_or_load("a", lambda: 1))
         self.assertEqual(cache.get_or_load("a", lambda: 2), 2)
+
+
+class TestBatch(unittest.TestCase):
+    def test_shared_deadline_and_distinct_hits(self):
+        clock = FakeClock()
+        cache = TTLCache(clock=clock)
+        cache.set_many({"a": None, "b": False}, ttl=2)
+        self.assertEqual(cache.get_many(iter("abbaZ")), {"a": None, "b": False})
+        clock.advance(2)
+        self.assertEqual(cache.get_many("ab"), {})
+        stats = cache.stats()
+        self.assertEqual((stats["hits"], stats["misses"], stats["expirations"]), (2, 3, 2))
+
+    def test_lru_and_invalidation(self):
+        cache = TTLCache(max_size=3)
+        cache.set_many(dict.fromkeys("abc"))
+        cache.get_many(["a", "b"])
+        cache.set_many({"d": 4, "e": 5})
+        self.assertEqual(cache.get_many("abcde"), {"b": None, "d": 4, "e": 5})
+        self.assertEqual(cache.stats()["evictions"], 2)
+        cache.set_many(dict.fromkeys("bex"), ttl=0)
+        self.assertEqual(cache.stats()["invalidations"], 2)
+        self.assertEqual(cache.get_many("bde"), {"d": 4})
+
+    def test_one_lock_and_clock_read_per_batch(self):
+        clock = Mock(return_value=1)
+        cache = TTLCache(max_size=2, clock=clock)
+        with patch.object(cache, "_lock") as lock:
+            cache.set_many(dict.fromkeys("abc"))
+            self.assertEqual(cache.get_many("abc"), {"b": None, "c": None})
+            self.assertEqual(lock.__enter__.call_count, 2)
+            self.assertEqual(clock.call_count, 2)
+
+    def test_bad_inputs_do_not_partially_update_cache_or_stats(self):
+        cache = TTLCache()
+        cache.set("a", 1)
+        before = cache.stats()
+        with self.assertRaises(TypeError):
+            cache.get_many(["a", []])
+        with self.assertRaises(TypeError):
+            cache.set_many({"a": 2}, ttl="bad")
+        cache.set_many({})
+        self.assertEqual(cache.get_many([]), {})
+        self.assertEqual(cache.stats(), before)
+        self.assertEqual(cache.get("a"), 1)
 
 
 if __name__ == "__main__":
